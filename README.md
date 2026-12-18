@@ -33,6 +33,7 @@ flowchart LR
 - Remote upstreams must use HTTPS; plain HTTP is accepted only for loopback development.
 - Redirect following is disabled, and HTTP request/response bodies have size limits.
 - Caller authorization and other arbitrary request headers are not forwarded to the upstream.
+- Per-client fixed-window rate limiting (`rate_limit_per_minute` in `gateway.toml`, default 60). Requests over the limit get `429`. The counter is in memory and per process.
 - Automated tests verify the allow/deny behavior and assert that denied requests do not increment the mock upstream's request counter.
 
 ## Requirements
@@ -118,7 +119,7 @@ A valid token alone is insufficient. A request must also match one of the authen
 
 **Trusted inputs:** `gateway.toml`, `policy.toml`, deployment environment, and the upstream server are administrator-controlled. Protect configuration changes as privileged operations.
 
-**Not yet implemented:** token rotation/revocation without restart, a secure token-provisioning interface, persistent audit storage, rate limiting, per-client quotas, metrics/tracing, distributed policy management, TLS termination at the gateway, graceful shutdown, container hardening, and comprehensive fuzz/property testing.
+**Not yet implemented:** token rotation/revocation without restart, a secure token-provisioning interface, persistent audit storage, per-client quotas, rate limit state shared across instances, metrics/tracing, distributed policy management, TLS termination at the gateway, graceful shutdown, container hardening, and comprehensive fuzz/property testing.
 
 The current policy authorizes on method and path, not query-parameter values. Query strings are passed upstream unchanged; applications whose authorization depends on query parameters need additional policy rules. The example also runs its mock upstream inside the same binary for local convenience. Do not expose this configuration to the public internet or describe the project as production-ready.
 

@@ -1,3 +1,6 @@
 # Owner-controlled upstream destination. Client requests cannot override this URL.
 upstream_base_url = "http://127.0.0.1:9001"
 policy_file = "policy.toml"
+
+# Maximum requests per client per minute (allowed and denied requests both count).
+rate_limit_per_minute = 60
