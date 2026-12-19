@@ -7,6 +7,7 @@ use axum::{
 };
 use futures_util::StreamExt;
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
     env, fs,
@@ -15,7 +16,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
     },
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 const MAX_REQUEST_BODY_BYTES: usize = 2 * 1024 * 1024;
@@ -29,9 +30,53 @@ struct ApiPermission {
     method: String,
 }
 
+/// A caller the gateway knows about. The token itself lives in an environment
+/// variable, never in a config file.
+#[derive(Debug, Deserialize)]
+struct ClientConfig {
+    name: String,
+    token_env: String,
+}
+
 #[derive(Debug, Deserialize)]
 struct Policy {
+    #[serde(default)]
+    clients: Vec<ClientConfig>,
     permissions: Vec<ApiPermission>,
+}
+
+type TokenHash = [u8; 32];
+
+/// Tokens are looked up by their SHA-256 digest, so the raw token is never kept in
+/// memory after startup and lookups do not compare caller input to a secret directly.
+fn hash_token(token: &str) -> TokenHash {
+    Sha256::digest(token.as_bytes()).into()
+}
+
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or(0)
+}
+
+const MAX_LOGGED_PATH_CHARS: usize = 200;
+
+/// One audit record. Built with serde_json so caller controlled text is always
+/// escaped. Tokens are never passed in here.
+fn audit_entry(event: &str, client: Option<&str>, method: &str, path: &str) -> serde_json::Value {
+    let path: String = path.chars().take(MAX_LOGGED_PATH_CHARS).collect();
+    serde_json::json!({
+        "ts": now_secs(),
+        "event": event,
+        "client": client,
+        "method": method,
+        "path": path,
+    })
+}
+
+fn audit(event: &str, client: Option<&str>, method: &str, path: &str) {
+    println!("{}", audit_entry(event, client, method, path));
 }
 
 const DEFAULT_RATE_LIMIT_PER_MINUTE: u32 = 60;
@@ -98,7 +143,7 @@ impl RateLimiter {
 struct AppState {
     policy: Arc<Policy>,
     // Tokens are loaded from server environment variables and never logged.
-    clients_by_token: Arc<HashMap<String, String>>,
+    clients_by_token: Arc<HashMap<TokenHash, String>>,
     upstream_base_url: reqwest::Url,
     http_client: reqwest::Client,
     rate_limiter: Arc<RateLimiter>,
@@ -130,6 +175,19 @@ fn is_safe_api_path(path: &str) -> bool {
 }
 
 fn validate_policy(policy: &Policy) -> Result<(), String> {
+    if policy.clients.is_empty() {
+        return Err("policy must define at least one [[clients]] entry".to_owned());
+    }
+    let mut seen_clients = std::collections::HashSet::new();
+    for client in &policy.clients {
+        if client.name.trim().is_empty() || client.token_env.trim().is_empty() {
+            return Err("every client needs a name and a token_env".to_owned());
+        }
+        if !seen_clients.insert(client.name.as_str()) {
+            return Err(format!("client {:?} is defined twice", client.name));
+        }
+    }
+
     if policy.permissions.is_empty() {
         return Err("policy must contain at least one permission".to_owned());
     }
@@ -137,6 +195,13 @@ fn validate_policy(policy: &Policy) -> Result<(), String> {
     for (index, permission) in policy.permissions.iter().enumerate() {
         if permission.client.trim().is_empty() {
             return Err(format!("permission {} has an empty client name", index + 1));
+        }
+        if !seen_clients.contains(permission.client.as_str()) {
+            return Err(format!(
+                "permission {} refers to unknown client {:?}",
+                index + 1,
+                permission.client
+            ));
         }
         if !is_safe_api_path(&permission.path) {
             return Err(format!(
@@ -191,7 +256,7 @@ fn parse_upstream_base_url(raw: &str) -> Result<reqwest::Url, String> {
 fn load_token(
     env_name: &str,
     client_name: &str,
-    clients_by_token: &mut HashMap<String, String>,
+    clients_by_token: &mut HashMap<TokenHash, String>,
 ) -> Result<(), String> {
     let token = env::var(env_name)
         .map_err(|_| format!("required environment variable {env_name} is not set"))?;
@@ -206,11 +271,12 @@ fn load_token(
             "token in {env_name} must be ASCII without whitespace"
         ));
     }
-    if clients_by_token.contains_key(&token) {
+    let token_hash = hash_token(&token);
+    if clients_by_token.contains_key(&token_hash) {
         return Err("each client must have a unique token".to_owned());
     }
 
-    clients_by_token.insert(token, client_name.to_owned());
+    clients_by_token.insert(token_hash, client_name.to_owned());
     Ok(())
 }
 
@@ -232,27 +298,33 @@ async fn proxy_handler(State(state): State<AppState>, request: Request<Body>) ->
         }
     });
 
-    let client_name = match supplied_token.and_then(|token| state.clients_by_token.get(token)) {
-        Some(client) => client,
-        None => return response(StatusCode::UNAUTHORIZED, "Unauthorized"),
-    };
+    let method = parts.method.as_str();
+
+    let client_name =
+        match supplied_token.and_then(|token| state.clients_by_token.get(&hash_token(token))) {
+            Some(client) => client,
+            None => {
+                audit("unauthorized", None, method, parts.uri.path());
+                return response(StatusCode::UNAUTHORIZED, "Unauthorized");
+            }
+        };
 
     // Rate limit per authenticated client, before any other work is done.
     if !state.rate_limiter.allow(client_name) {
-        println!("[RATE LIMIT] client={}", client_name);
+        audit("rate_limited", Some(client_name), method, parts.uri.path());
         return response(StatusCode::TOO_MANY_REQUESTS, "Rate limit exceeded");
     }
 
     // 2. Derive the API path from the gateway route and reject ambiguous forms.
     let Some(api_path) = parts.uri.path().strip_prefix("/proxy") else {
+        audit("unknown_route", Some(client_name), method, parts.uri.path());
         return response(StatusCode::NOT_FOUND, "Unknown gateway route");
     };
 
     if !is_safe_api_path(api_path) {
+        audit("bad_path", Some(client_name), method, api_path);
         return response(StatusCode::BAD_REQUEST, "Unsafe or ambiguous API path");
     }
-
-    let method = parts.method.as_str();
 
     // 3. Exact match: authenticated identity + HTTP method + normalized-safe path.
     let permitted = state.policy.permissions.iter().any(|permission| {
@@ -262,10 +334,7 @@ async fn proxy_handler(State(state): State<AppState>, request: Request<Body>) ->
     });
 
     if !permitted {
-        println!(
-            "[DENY] client={} method={} path={}",
-            client_name, method, api_path
-        );
+        audit("deny", Some(client_name), method, api_path);
         return response(StatusCode::FORBIDDEN, "Blocked by SENTINEL-API policy");
     }
 
@@ -297,15 +366,13 @@ async fn proxy_handler(State(state): State<AppState>, request: Request<Body>) ->
         outgoing = outgoing.header("content-type", content_type);
     }
 
-    println!(
-        "[ALLOW] client={} method={} path={}",
-        client_name, method, api_path
-    );
+    audit("allow", Some(client_name), method, api_path);
 
     let upstream = match outgoing.send().await {
         Ok(result) => result,
         Err(error) => {
             eprintln!("[UPSTREAM ERROR] request failed: {error}");
+            audit("upstream_error", Some(client_name), method, api_path);
             return response(StatusCode::BAD_GATEWAY, "Upstream request failed");
         }
     };
@@ -349,13 +416,13 @@ async fn proxy_handler(State(state): State<AppState>, request: Request<Body>) ->
 // Local-only mock upstream for deterministic portfolio demos.
 async fn mock_status(State(hits): State<Arc<AtomicUsize>>) -> axum::Json<serde_json::Value> {
     let count = hits.fetch_add(1, Ordering::SeqCst) + 1;
-    println!("[MOCK UPSTREAM] GET /v1/status reached (request #{count})");
+    eprintln!("[MOCK UPSTREAM] GET /v1/status reached (request #{count})");
     axum::Json(serde_json::json!({"status": "healthy", "service": "mock-api"}))
 }
 
 async fn mock_users(State(hits): State<Arc<AtomicUsize>>) -> axum::Json<serde_json::Value> {
     let count = hits.fetch_add(1, Ordering::SeqCst) + 1;
-    println!("[MOCK UPSTREAM] GET /v1/users reached (request #{count})");
+    eprintln!("[MOCK UPSTREAM] GET /v1/users reached (request #{count})");
     axum::Json(serde_json::json!({"users": ["demo-user"]}))
 }
 
@@ -374,14 +441,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .unwrap_or_else(|error| panic!("Invalid policy configuration: {error}"));
 
     let mut clients_by_token = HashMap::new();
-    load_token("SENTINEL_DEMO_APP_TOKEN", "demo-app", &mut clients_by_token)
-        .unwrap_or_else(|error| panic!("Invalid demo-app token: {error}"));
-    load_token(
-        "SENTINEL_BILLING_APP_TOKEN",
-        "billing-app",
-        &mut clients_by_token,
-    )
-    .unwrap_or_else(|error| panic!("Invalid billing-app token: {error}"));
+    for client in &policy.clients {
+        load_token(&client.token_env, &client.name, &mut clients_by_token)
+            .unwrap_or_else(|error| panic!("Invalid token for client {}: {error}", client.name));
+    }
 
     if config.rate_limit_per_minute == 0 {
         panic!("Invalid configuration: rate_limit_per_minute must be at least 1");
@@ -407,7 +470,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .with_state(upstream_hits);
 
         tokio::spawn(async move {
-            println!("[MOCK UPSTREAM] Listening on 127.0.0.1:9001 (local demo only)");
+            eprintln!("[MOCK UPSTREAM] Listening on 127.0.0.1:9001 (local demo only)");
             if let Err(error) = axum::serve(mock_listener, mock_app).await {
                 eprintln!("[MOCK SERVER ERROR] {error}");
             }
@@ -431,9 +494,42 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .route("/proxy/{*path}", any(proxy_handler))
         .with_state(state);
 
-    println!("[SENTINEL-API] Listening on http://{address}");
-    axum::serve(gateway_listener, gateway_app).await?;
+    println!(
+        "{}",
+        serde_json::json!({"ts": now_secs(), "event": "listening", "addr": address.to_string()})
+    );
+    axum::serve(gateway_listener, gateway_app)
+        .with_graceful_shutdown(shutdown_signal())
+        .await?;
+    println!(
+        "{}",
+        serde_json::json!({"ts": now_secs(), "event": "shutdown"})
+    );
     Ok(())
+}
+
+/// Resolves on Ctrl+C or SIGTERM so in flight requests can finish before exit.
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut signal) => {
+                signal.recv().await;
+            }
+            Err(_) => std::future::pending::<()>().await,
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {}
+        _ = terminate => {}
+    }
 }
 
 #[cfg(test)]
@@ -468,10 +564,11 @@ mod tests {
         let demo_token = "test-demo-token-for-unit-tests-2026";
         let billing_token = "test-billing-token-for-unit-tests-2026";
         let clients_by_token = HashMap::from([
-            (demo_token.to_owned(), "demo-app".to_owned()),
-            (billing_token.to_owned(), "billing-app".to_owned()),
+            (hash_token(demo_token), "demo-app".to_owned()),
+            (hash_token(billing_token), "billing-app".to_owned()),
         ]);
         let policy = Policy {
+            clients: vec![],
             permissions: vec![
                 ApiPermission {
                     client: "demo-app".to_owned(),
@@ -620,6 +717,116 @@ mod tests {
         assert!(!limiter.allow("demo-app"));
         std::thread::sleep(Duration::from_millis(80));
         assert!(limiter.allow("demo-app"));
+    }
+
+    fn client(name: &str, token_env: &str) -> ClientConfig {
+        ClientConfig {
+            name: name.to_owned(),
+            token_env: token_env.to_owned(),
+        }
+    }
+
+    fn permission(client: &str) -> ApiPermission {
+        ApiPermission {
+            client: client.to_owned(),
+            path: "/v1/status".to_owned(),
+            method: "GET".to_owned(),
+        }
+    }
+
+    #[test]
+    fn policy_validation_checks_clients() {
+        let good = Policy {
+            clients: vec![client("demo-app", "DEMO_TOKEN")],
+            permissions: vec![permission("demo-app")],
+        };
+        assert!(validate_policy(&good).is_ok());
+
+        let no_clients = Policy {
+            clients: vec![],
+            permissions: vec![permission("demo-app")],
+        };
+        assert!(validate_policy(&no_clients).is_err());
+
+        let unknown_client = Policy {
+            clients: vec![client("demo-app", "DEMO_TOKEN")],
+            permissions: vec![permission("someone-else")],
+        };
+        assert!(validate_policy(&unknown_client).is_err());
+
+        let duplicate = Policy {
+            clients: vec![client("demo-app", "A"), client("demo-app", "B")],
+            permissions: vec![permission("demo-app")],
+        };
+        assert!(validate_policy(&duplicate).is_err());
+    }
+
+    #[test]
+    fn token_hashes_differ_and_are_stable() {
+        assert_eq!(hash_token("same-token"), hash_token("same-token"));
+        assert_ne!(hash_token("token-one"), hash_token("token-two"));
+    }
+
+    #[test]
+    fn audit_entries_are_escaped_and_bounded() {
+        let long_path = format!("/{}", "a".repeat(1000));
+        let entry = audit_entry("deny", Some("demo-app"), "GET", &long_path);
+        assert_eq!(entry["event"], "deny");
+        assert_eq!(entry["client"], "demo-app");
+        assert_eq!(
+            entry["path"].as_str().unwrap().chars().count(),
+            MAX_LOGGED_PATH_CHARS
+        );
+
+        let nasty = audit_entry("unauthorized", None, "GET", "/x\"\n{\"event\":\"allow\"}");
+        assert!(nasty["client"].is_null());
+        // The whole record is one JSON line, so injected text cannot forge a second entry.
+        assert!(!nasty.to_string().contains('\n'));
+    }
+
+    #[test]
+    fn accepted_paths_never_contain_dangerous_forms() {
+        // Deterministic pseudo random strings built from the characters that matter.
+        let alphabet: Vec<char> = "/./%\\ ?#a1-_\u{7f}\u{e9}".chars().collect();
+        let mut state: u64 = 0x2545_F491_4F6C_DD1D;
+        let mut accepted = 0;
+
+        for _ in 0..200_000 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+
+            let length = (state % 12) as usize + 1;
+            let mut candidate = String::from("/");
+            let mut bits = state;
+            for _ in 0..length {
+                candidate.push(alphabet[(bits % alphabet.len() as u64) as usize]);
+                bits = bits.rotate_right(5) ^ state;
+            }
+
+            if is_safe_api_path(&candidate) {
+                accepted += 1;
+                assert!(!candidate.contains("//"), "{candidate:?}");
+                assert!(!candidate.contains('%'), "{candidate:?}");
+                assert!(!candidate.contains('\\'), "{candidate:?}");
+                assert!(
+                    !candidate.contains('?') && !candidate.contains('#'),
+                    "{candidate:?}"
+                );
+                assert!(candidate.is_ascii(), "{candidate:?}");
+                assert!(
+                    !candidate
+                        .split('/')
+                        .any(|segment| segment == "." || segment == ".."),
+                    "{candidate:?}"
+                );
+            }
+        }
+
+        assert!(
+            accepted > 0,
+            "the generator should produce some valid paths"
+        );
     }
 
     #[test]

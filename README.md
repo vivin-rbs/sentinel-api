@@ -65,7 +65,7 @@ flowchart LR
 
 ### Current controls
 
-- Separate server-side tokens map to `demo-app` and `billing-app` identities.
+- Clients are declared in `policy.toml`. Each one names an environment variable that holds its token, and tokens are kept in memory only as SHA-256 digests.
 - TOML allowlist checks the authenticated identity, exact HTTP method, and exact path.
 - Unknown/missing tokens fail with `401`; authenticated but unauthorized requests fail with `403`.
 - Percent-encoded paths, backslashes, repeated slashes, dot segments, and other ambiguous path forms are rejected.
@@ -122,7 +122,7 @@ try {
 }
 ```
 
-Expected: `403`. The gateway should log a `[DENY]` entry; the mock upstream should not receive the denied request.
+Expected: `403`. The gateway should log a `deny` event; the mock upstream should not receive the denied request.
 
 ## Verification
 
@@ -139,9 +139,17 @@ The integration-style test starts a gateway and a counting upstream on ephemeral
 
 ## Policy example
 
-`policy.toml` contains exact permissions:
+`policy.toml` declares who the clients are and exactly what each one may call. Tokens never go in this file, only the name of the environment variable that holds them:
 
 ```toml
+[[clients]]
+name = "demo-app"
+token_env = "SENTINEL_DEMO_APP_TOKEN"
+
+[[clients]]
+name = "billing-app"
+token_env = "SENTINEL_BILLING_APP_TOKEN"
+
 [[permissions]]
 client = "demo-app"
 path = "/v1/status"
@@ -153,13 +161,27 @@ path = "/v1/users"
 method = "GET"
 ```
 
-A valid token alone is insufficient. A request must also match one of the authenticated client's entries.
+A valid token alone is insufficient. A request must also match one of the authenticated client's entries. The gateway refuses to start if a permission names a client that is not declared, if a client is declared twice, or if two clients share a token.
+
+## Audit log
+
+Every decision is written to stdout as one JSON object per line, so it works with `jq`, Loki, Datadog and similar tools:
+
+```
+{"client":"demo-app","event":"allow","method":"GET","path":"/v1/status","ts":1797698905}
+{"client":"demo-app","event":"deny","method":"GET","path":"/v1/users","ts":1797698905}
+{"client":null,"event":"unauthorized","method":"GET","path":"/proxy/v1/status","ts":1797698905}
+```
+
+Events: `listening`, `allow`, `deny`, `unauthorized`, `rate_limited`, `bad_path`, `unknown_route`, `upstream_error`, `shutdown`. Tokens are never logged, and logged paths are cut at 200 characters. The local mock upstream writes to stderr.
+
+Stop the gateway with Ctrl+C or SIGTERM. It stops accepting connections and lets requests in flight finish.
 
 ## Security model and limitations
 
 **Trusted inputs:** `gateway.toml`, `policy.toml`, deployment environment, and the upstream server are administrator-controlled. Protect configuration changes as privileged operations.
 
-**Not yet implemented:** token rotation/revocation without restart, a secure token-provisioning interface, persistent audit storage, per-client quotas, rate limit state shared across instances, metrics/tracing, distributed policy management, TLS termination at the gateway, graceful shutdown, container hardening, and comprehensive fuzz/property testing.
+**Not yet implemented:** token rotation/revocation without restart, a secure token-provisioning interface, persistent audit storage, per-client quotas, rate limit state shared across instances, metrics, distributed policy management, TLS termination at the gateway, container hardening, and coverage-guided fuzzing (the path validator has randomized property tests, but no `cargo-fuzz` target yet).
 
 The current policy authorizes on method and path, not query-parameter values. Query strings are passed upstream unchanged; applications whose authorization depends on query parameters need additional policy rules. The example also runs its mock upstream inside the same binary for local convenience. Do not expose this configuration to the public internet or describe the project as production-ready.
 
@@ -170,13 +192,13 @@ A further deployment requirement is network isolation: if clients can call the u
 Ideas that would move this toward production use. Each has an issue you can pick up.
 
 - [ ] Reload tokens and policy without a restart
-- [ ] Load clients and tokens from the policy file instead of fixed environment variable names
-- [ ] Hash stored tokens and compare in constant time
-- [ ] Structured JSON audit log
+- [x] Load clients and tokens from the policy file instead of fixed environment variable names
+- [x] Hash stored tokens before lookup
+- [x] Structured JSON audit log
 - [ ] Prometheus metrics endpoint
 - [ ] Policy rules that can match query parameters
-- [ ] Graceful shutdown
-- [ ] Fuzz tests for path validation
+- [x] Graceful shutdown
+- [x] Randomized property tests for path validation (a `cargo-fuzz` target is still open)
 
 ## Contributing
 
