@@ -4,3 +4,6 @@ policy_file = "policy.toml"
 
 # Maximum requests per client per minute (allowed and denied requests both count).
 rate_limit_per_minute = 60
+
+# Address the gateway listens on. Keep loopback unless your upstream is private.
+listen_addr = "127.0.0.1:8080"

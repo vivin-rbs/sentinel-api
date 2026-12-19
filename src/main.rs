@@ -35,9 +35,14 @@ struct Policy {
 }
 
 const DEFAULT_RATE_LIMIT_PER_MINUTE: u32 = 60;
+const DEFAULT_LISTEN_ADDR: &str = "127.0.0.1:8080";
 
 fn default_rate_limit() -> u32 {
     DEFAULT_RATE_LIMIT_PER_MINUTE
+}
+
+fn default_listen_addr() -> String {
+    DEFAULT_LISTEN_ADDR.to_owned()
 }
 
 #[derive(Debug, Deserialize)]
@@ -47,6 +52,9 @@ struct GatewayConfig {
     // Maximum requests per client per minute. Counts allowed and denied requests.
     #[serde(default = "default_rate_limit")]
     rate_limit_per_minute: u32,
+    // Address the gateway listens on. Keep it on loopback unless the upstream is private.
+    #[serde(default = "default_listen_addr")]
+    listen_addr: String,
 }
 
 /// Fixed-window limiter keyed by authenticated client name.
@@ -353,7 +361,9 @@ async fn mock_users(State(hits): State<Arc<AtomicUsize>>) -> axum::Json<serde_js
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let config_text = fs::read_to_string("gateway.toml")?;
+    // SENTINEL_CONFIG lets containers and services point at their own config file.
+    let config_path = env::var("SENTINEL_CONFIG").unwrap_or_else(|_| "gateway.toml".to_owned());
+    let config_text = fs::read_to_string(&config_path)?;
     let config: GatewayConfig = toml::from_str(&config_text)?;
     let upstream_base_url = parse_upstream_base_url(&config.upstream_base_url)
         .unwrap_or_else(|error| panic!("Invalid upstream configuration: {error}"));
@@ -415,7 +425,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         )),
     };
 
-    let gateway_listener = tokio::net::TcpListener::bind("127.0.0.1:8080").await?;
+    let gateway_listener = tokio::net::TcpListener::bind(&config.listen_addr).await?;
     let address: SocketAddr = gateway_listener.local_addr()?;
     let gateway_app = Router::new()
         .route("/proxy/{*path}", any(proxy_handler))

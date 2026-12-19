@@ -1,14 +1,54 @@
 # SENTINEL-API
 
+[![CI](https://github.com/vivin-rbs/sentinel-api/actions/workflows/ci.yml/badge.svg)](https://github.com/vivin-rbs/sentinel-api/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![Rust](https://img.shields.io/badge/built%20with-Rust-orange.svg)](https://www.rust-lang.org)
+
 **A Rust reverse-proxy API gateway with per-client token authentication and explicit route authorization.**
 
 SENTINEL-API sits in front of an upstream API. Each caller presents a bearer token; the gateway resolves that token to a client identity, checks the client's configured HTTP-method/path permission, and only then forwards the request to an owner-configured upstream.
 
-> **Status:** portfolio prototype / local demonstration. It is not production-ready and has not undergone independent security review.
+> **Status:** early open source prototype. It is not production-ready and has not undergone independent security review. Contributions are welcome, see [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Why it exists
 
 Vibe-coded and small SaaS applications often place API endpoints behind broad application credentials or expose endpoints without a clear per-client permission boundary. SENTINEL-API explores a simple enforcement layer where access is denied unless the client, method, and path match an explicit policy entry.
+
+## Quick start
+
+You need the Rust stable toolchain, or Docker.
+
+```
+git clone https://github.com/vivin-rbs/sentinel-api
+cd sentinel-api
+export SENTINEL_DEMO_APP_TOKEN=$(openssl rand -hex 32)
+export SENTINEL_BILLING_APP_TOKEN=$(openssl rand -hex 32)
+cargo run
+```
+
+In a second terminal, run `./demo.sh` (or `./demo.ps1` on Windows). It shows an allowed request (200), a request blocked by policy (403) and a request with no token (401).
+
+With Docker instead:
+
+```
+cp .env.example .env     # put two long random tokens in it
+docker compose up --build
+```
+
+The Docker setup publishes the port on loopback only.
+
+## Configuration
+
+`gateway.toml`:
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `upstream_base_url` | required | The one upstream the gateway may call. HTTPS, or plain HTTP on loopback only. |
+| `policy_file` | required | Path to the policy file. |
+| `rate_limit_per_minute` | `60` | Requests per client per minute. Over the limit gets `429`. |
+| `listen_addr` | `127.0.0.1:8080` | Address the gateway listens on. |
+
+Set `SENTINEL_CONFIG` to use a different config file path.
 
 ## Architecture
 
@@ -125,8 +165,23 @@ The current policy authorizes on method and path, not query-parameter values. Qu
 
 A further deployment requirement is network isolation: if clients can call the upstream directly, they can bypass the gateway. Production upstreams must be private/restricted so application clients reach them only through the intended enforcement point.
 
-## Portfolio summary
+## Roadmap
 
-> Built SENTINEL-API, a Rust/Axum reverse-proxy gateway that authenticates client applications using server-side bearer tokens and enforces exact per-client HTTP method/path policies before forwarding requests. Added fail-closed authorization, path ambiguity checks, owner-configured upstream routing, timeout/body-size limits, and automated tests that verify denied requests do not reach the upstream.
+Ideas that would move this toward production use. Each has an issue you can pick up.
 
+- [ ] Reload tokens and policy without a restart
+- [ ] Load clients and tokens from the policy file instead of fixed environment variable names
+- [ ] Hash stored tokens and compare in constant time
+- [ ] Structured JSON audit log
+- [ ] Prometheus metrics endpoint
+- [ ] Policy rules that can match query parameters
+- [ ] Graceful shutdown
+- [ ] Fuzz tests for path validation
 
+## Contributing
+
+Pull requests and issues are welcome. Read [CONTRIBUTING.md](CONTRIBUTING.md) first, and report security problems privately as described in [SECURITY.md](SECURITY.md).
+
+## License
+
+MIT, see [LICENSE](LICENSE).
