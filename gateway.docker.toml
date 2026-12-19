@@ -1,0 +1,6 @@
+# Config used by the Docker image. The built in mock upstream runs inside the same container.
+upstream_base_url = "http://127.0.0.1:9001"
+policy_file = "policy.toml"
+rate_limit_per_minute = 60
+# Listens on all interfaces inside the container. Publish the port to loopback only (see docker-compose.yml).
+listen_addr = "0.0.0.0:8080"

@@ -12,10 +12,10 @@ use std::{
     env, fs,
     net::SocketAddr,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 const MAX_REQUEST_BODY_BYTES: usize = 2 * 1024 * 1024;
@@ -34,10 +34,64 @@ struct Policy {
     permissions: Vec<ApiPermission>,
 }
 
+const DEFAULT_RATE_LIMIT_PER_MINUTE: u32 = 60;
+const DEFAULT_LISTEN_ADDR: &str = "127.0.0.1:8080";
+
+fn default_rate_limit() -> u32 {
+    DEFAULT_RATE_LIMIT_PER_MINUTE
+}
+
+fn default_listen_addr() -> String {
+    DEFAULT_LISTEN_ADDR.to_owned()
+}
+
 #[derive(Debug, Deserialize)]
 struct GatewayConfig {
     upstream_base_url: String,
     policy_file: String,
+    // Maximum requests per client per minute. Counts allowed and denied requests.
+    #[serde(default = "default_rate_limit")]
+    rate_limit_per_minute: u32,
+    // Address the gateway listens on. Keep it on loopback unless the upstream is private.
+    #[serde(default = "default_listen_addr")]
+    listen_addr: String,
+}
+
+/// Fixed-window limiter keyed by authenticated client name.
+struct RateLimiter {
+    limit: u32,
+    window: Duration,
+    clients: Mutex<HashMap<String, (Instant, u32)>>,
+}
+
+impl RateLimiter {
+    fn new(limit: u32, window: Duration) -> Self {
+        Self {
+            limit,
+            window,
+            clients: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Returns true when the request fits inside the client's current window.
+    fn allow(&self, client: &str) -> bool {
+        let mut clients = self
+            .clients
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let now = Instant::now();
+        let entry = clients.entry(client.to_owned()).or_insert((now, 0));
+
+        if now.duration_since(entry.0) >= self.window {
+            *entry = (now, 0);
+        }
+        if entry.1 >= self.limit {
+            return false;
+        }
+
+        entry.1 += 1;
+        true
+    }
 }
 
 #[derive(Clone)]
@@ -47,6 +101,7 @@ struct AppState {
     clients_by_token: Arc<HashMap<String, String>>,
     upstream_base_url: reqwest::Url,
     http_client: reqwest::Client,
+    rate_limiter: Arc<RateLimiter>,
 }
 
 fn response(status: StatusCode, message: impl Into<String>) -> Response<Body> {
@@ -182,6 +237,12 @@ async fn proxy_handler(State(state): State<AppState>, request: Request<Body>) ->
         None => return response(StatusCode::UNAUTHORIZED, "Unauthorized"),
     };
 
+    // Rate limit per authenticated client, before any other work is done.
+    if !state.rate_limiter.allow(client_name) {
+        println!("[RATE LIMIT] client={}", client_name);
+        return response(StatusCode::TOO_MANY_REQUESTS, "Rate limit exceeded");
+    }
+
     // 2. Derive the API path from the gateway route and reject ambiguous forms.
     let Some(api_path) = parts.uri.path().strip_prefix("/proxy") else {
         return response(StatusCode::NOT_FOUND, "Unknown gateway route");
@@ -300,7 +361,9 @@ async fn mock_users(State(hits): State<Arc<AtomicUsize>>) -> axum::Json<serde_js
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let config_text = fs::read_to_string("gateway.toml")?;
+    // SENTINEL_CONFIG lets containers and services point at their own config file.
+    let config_path = env::var("SENTINEL_CONFIG").unwrap_or_else(|_| "gateway.toml".to_owned());
+    let config_text = fs::read_to_string(&config_path)?;
     let config: GatewayConfig = toml::from_str(&config_text)?;
     let upstream_base_url = parse_upstream_base_url(&config.upstream_base_url)
         .unwrap_or_else(|error| panic!("Invalid upstream configuration: {error}"));
@@ -319,6 +382,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         &mut clients_by_token,
     )
     .unwrap_or_else(|error| panic!("Invalid billing-app token: {error}"));
+
+    if config.rate_limit_per_minute == 0 {
+        panic!("Invalid configuration: rate_limit_per_minute must be at least 1");
+    }
 
     let http_client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
@@ -352,9 +419,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         clients_by_token: Arc::new(clients_by_token),
         upstream_base_url,
         http_client,
+        rate_limiter: Arc::new(RateLimiter::new(
+            config.rate_limit_per_minute,
+            Duration::from_secs(60),
+        )),
     };
 
-    let gateway_listener = tokio::net::TcpListener::bind("127.0.0.1:8080").await?;
+    let gateway_listener = tokio::net::TcpListener::bind(&config.listen_addr).await?;
     let address: SocketAddr = gateway_listener.local_addr()?;
     let gateway_app = Router::new()
         .route("/proxy/{*path}", any(proxy_handler))
@@ -424,6 +495,7 @@ mod tests {
             clients_by_token: Arc::new(clients_by_token),
             upstream_base_url: reqwest::Url::parse(&format!("http://{mock_address}")).unwrap(),
             http_client,
+            rate_limiter: Arc::new(RateLimiter::new(1000, Duration::from_secs(60))),
         };
 
         let gateway_app = Router::new()
@@ -526,6 +598,28 @@ mod tests {
             .unwrap();
         assert_eq!(result.status(), StatusCode::OK);
         assert_eq!(upstream_hits.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn rate_limiter_blocks_after_limit_and_isolates_clients() {
+        let limiter = RateLimiter::new(2, Duration::from_secs(60));
+
+        assert!(limiter.allow("demo-app"));
+        assert!(limiter.allow("demo-app"));
+        assert!(!limiter.allow("demo-app"));
+
+        // Another client has its own budget.
+        assert!(limiter.allow("billing-app"));
+    }
+
+    #[test]
+    fn rate_limiter_resets_after_window() {
+        let limiter = RateLimiter::new(1, Duration::from_millis(50));
+
+        assert!(limiter.allow("demo-app"));
+        assert!(!limiter.allow("demo-app"));
+        std::thread::sleep(Duration::from_millis(80));
+        assert!(limiter.allow("demo-app"));
     }
 
     #[test]
