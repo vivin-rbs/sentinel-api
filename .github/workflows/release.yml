@@ -35,7 +35,7 @@ jobs:
           cp target/release/${{ matrix.bin }} dist/
           cp gateway.toml policy.toml README.md LICENSE dist/
           tar -czf sentinel-api-${{ github.ref_name }}-${{ matrix.name }}.tar.gz -C dist .
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.name }}
           path: sentinel-api-*.tar.gz
