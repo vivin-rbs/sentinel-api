@@ -7,3 +7,7 @@ rate_limit_per_minute = 60
 
 # Address the gateway listens on. Keep loopback unless your upstream is private.
 listen_addr = "127.0.0.1:8080"
+
+# Read only dashboard at http://127.0.0.1:8081 (log in with SENTINEL_ADMIN_TOKEN as the password).
+# Delete this line to turn the dashboard off.
+admin_listen_addr = "127.0.0.1:8081"

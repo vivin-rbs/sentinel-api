@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>SENTINEL API</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <header>
+    <div class="brand"><span class="logo" aria-hidden="true"></span><h1>SENTINEL API</h1></div>
+    <div class="status"><span id="dot" class="dot"></span><span id="status-text">Connecting</span></div>
+  </header>
+
+  <main>
+    <section class="tiles" id="tiles"></section>
+
+    <section class="card">
+      <h2>Clients</h2>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Client</th><th class="num">Allowed</th><th class="num">Denied</th><th class="num">Rate limited</th><th class="num">Bad path</th></tr></thead>
+          <tbody id="clients"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>Policy</h2>
+      <p class="muted">Only these exact combinations are forwarded. Everything else is blocked.</p>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Client</th><th>Method</th><th>Path</th></tr></thead>
+          <tbody id="policy"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>Live events</h2>
+      <div class="table-wrap scroll">
+        <table>
+          <thead><tr><th>Time</th><th>Event</th><th>Client</th><th>Method</th><th>Path</th></tr></thead>
+          <tbody id="events"></tbody>
+        </table>
+      </div>
+      <p id="empty" class="muted" hidden>No traffic yet. Send a request through <code>/proxy</code> and it will show up here.</p>
+    </section>
+  </main>
+
+  <footer id="footer" class="muted"></footer>
+  <script src="/app.js"></script>
+</body>
+</html>

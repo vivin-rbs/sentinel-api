@@ -5,15 +5,16 @@ use axum::{
     http::{Request, Response, StatusCode},
     routing::{any, get},
 };
+use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
 use futures_util::StreamExt;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     env, fs,
     net::SocketAddr,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicUsize, Ordering},
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -75,8 +76,241 @@ fn audit_entry(event: &str, client: Option<&str>, method: &str, path: &str) -> s
     })
 }
 
+const MAX_RECENT_EVENTS: usize = 200;
+
+/// In memory counters and a short event history for the dashboard.
+#[derive(Default)]
+struct Stats {
+    recent: VecDeque<serde_json::Value>,
+    totals: HashMap<String, u64>,
+    by_client: HashMap<String, HashMap<String, u64>>,
+}
+
+fn stats() -> &'static Mutex<Stats> {
+    static STATS: OnceLock<Mutex<Stats>> = OnceLock::new();
+    STATS.get_or_init(|| Mutex::new(Stats::default()))
+}
+
+fn record(entry: &serde_json::Value) {
+    let mut stats = stats().lock().unwrap_or_else(|error| error.into_inner());
+    let event = entry["event"].as_str().unwrap_or("unknown").to_owned();
+
+    *stats.totals.entry(event.clone()).or_insert(0) += 1;
+    if let Some(client) = entry["client"].as_str() {
+        *stats
+            .by_client
+            .entry(client.to_owned())
+            .or_default()
+            .entry(event)
+            .or_insert(0) += 1;
+    }
+    if stats.recent.len() >= MAX_RECENT_EVENTS {
+        stats.recent.pop_front();
+    }
+    stats.recent.push_back(entry.clone());
+}
+
 fn audit(event: &str, client: Option<&str>, method: &str, path: &str) {
-    println!("{}", audit_entry(event, client, method, path));
+    let entry = audit_entry(event, client, method, path);
+    println!("{entry}");
+    record(&entry);
+}
+
+// ---- Admin dashboard (read only) -------------------------------------------------
+
+#[derive(Clone)]
+struct AdminState {
+    policy: Arc<Policy>,
+    token_hash: TokenHash,
+    upstream: String,
+    rate_limit_per_minute: u32,
+    started: Instant,
+}
+
+/// Accepts `Authorization: Basic base64(user:token)` (the browser prompt) or `Bearer <token>`.
+fn admin_credentials_ok(header: &str, expected: &TokenHash) -> bool {
+    let supplied = if let Some(token) = header.strip_prefix("Bearer ") {
+        token.to_owned()
+    } else if let Some(encoded) = header.strip_prefix("Basic ") {
+        let Ok(bytes) = BASE64.decode(encoded.trim()) else {
+            return false;
+        };
+        let Ok(text) = String::from_utf8(bytes) else {
+            return false;
+        };
+        match text.split_once(':') {
+            Some((_, password)) => password.to_owned(),
+            None => return false,
+        }
+    } else {
+        return false;
+    };
+
+    hash_token(&supplied) == *expected
+}
+
+async fn admin_auth(
+    State(state): State<AdminState>,
+    request: Request<Body>,
+    next: axum::middleware::Next,
+) -> Response<Body> {
+    let allowed = request
+        .headers()
+        .get("authorization")
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| admin_credentials_ok(value, &state.token_hash));
+
+    if allowed {
+        return next.run(request).await;
+    }
+
+    Response::builder()
+        .status(StatusCode::UNAUTHORIZED)
+        .header(
+            "www-authenticate",
+            "Basic realm=\"SENTINEL-API admin\", charset=\"UTF-8\"",
+        )
+        .header("cache-control", "no-store")
+        .body(Body::from("Unauthorized"))
+        .expect("static response is valid")
+}
+
+fn asset(content_type: &'static str, body: &'static str) -> Response<Body> {
+    Response::builder()
+        .status(StatusCode::OK)
+        .header("content-type", content_type)
+        .header("cache-control", "no-store")
+        .header("x-content-type-options", "nosniff")
+        .header("referrer-policy", "no-referrer")
+        .header(
+            "content-security-policy",
+            "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; \
+             base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+        )
+        .body(Body::from(body))
+        .expect("static response is valid")
+}
+
+async fn admin_index() -> Response<Body> {
+    asset("text/html; charset=utf-8", include_str!("admin/index.html"))
+}
+
+async fn admin_js() -> Response<Body> {
+    asset(
+        "text/javascript; charset=utf-8",
+        include_str!("admin/app.js"),
+    )
+}
+
+async fn admin_css() -> Response<Body> {
+    asset("text/css; charset=utf-8", include_str!("admin/style.css"))
+}
+
+async fn admin_summary(State(state): State<AdminState>) -> axum::Json<serde_json::Value> {
+    let (totals, by_client, recent) = {
+        let stats = stats().lock().unwrap_or_else(|error| error.into_inner());
+        (
+            stats.totals.clone(),
+            stats.by_client.clone(),
+            stats
+                .recent
+                .iter()
+                .rev()
+                .take(100)
+                .cloned()
+                .collect::<Vec<_>>(),
+        )
+    };
+
+    let clients: Vec<_> = state
+        .policy
+        .clients
+        .iter()
+        .map(|client| {
+            let count = |event: &str| {
+                by_client
+                    .get(&client.name)
+                    .and_then(|events| events.get(event))
+                    .copied()
+                    .unwrap_or(0)
+            };
+            serde_json::json!({
+                "name": client.name,
+                "allow": count("allow"),
+                "deny": count("deny"),
+                "rate_limited": count("rate_limited"),
+                "bad_path": count("bad_path"),
+            })
+        })
+        .collect();
+
+    let permissions: Vec<_> = state
+        .policy
+        .permissions
+        .iter()
+        .map(|permission| {
+            serde_json::json!({
+                "client": permission.client,
+                "method": permission.method,
+                "path": permission.path,
+            })
+        })
+        .collect();
+
+    axum::Json(serde_json::json!({
+        "uptime_secs": state.started.elapsed().as_secs(),
+        "upstream": state.upstream,
+        "rate_limit_per_minute": state.rate_limit_per_minute,
+        "totals": totals,
+        "clients": clients,
+        "permissions": permissions,
+        "recent": recent,
+    }))
+}
+
+fn admin_router(state: AdminState) -> Router {
+    Router::new()
+        .route("/", get(admin_index))
+        .route("/app.js", get(admin_js))
+        .route("/style.css", get(admin_css))
+        .route("/api/summary", get(admin_summary))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            admin_auth,
+        ))
+        .with_state(state)
+}
+
+/// Validates the dashboard settings. Returns the address and the hashed admin token.
+fn load_admin(
+    addr: &str,
+    allow_non_loopback: bool,
+    clients_by_token: &HashMap<TokenHash, String>,
+) -> Result<(SocketAddr, TokenHash), String> {
+    let address: SocketAddr = addr
+        .parse()
+        .map_err(|error| format!("invalid admin_listen_addr: {error}"))?;
+    if !address.ip().is_loopback() && !allow_non_loopback {
+        return Err(
+            "admin_listen_addr must be a loopback address unless admin_allow_non_loopback = true"
+                .to_owned(),
+        );
+    }
+
+    let token = env::var("SENTINEL_ADMIN_TOKEN")
+        .map_err(|_| "the dashboard needs SENTINEL_ADMIN_TOKEN to be set".to_owned())?;
+    if token.len() < MIN_TOKEN_LENGTH || !token.is_ascii() || token.chars().any(char::is_whitespace)
+    {
+        return Err(format!(
+            "SENTINEL_ADMIN_TOKEN must be at least {MIN_TOKEN_LENGTH} ASCII characters without whitespace"
+        ));
+    }
+    let hash = hash_token(&token);
+    if clients_by_token.contains_key(&hash) {
+        return Err("SENTINEL_ADMIN_TOKEN must differ from every client token".to_owned());
+    }
+
+    Ok((address, hash))
 }
 
 const DEFAULT_RATE_LIMIT_PER_MINUTE: u32 = 60;
@@ -100,6 +334,12 @@ struct GatewayConfig {
     // Address the gateway listens on. Keep it on loopback unless the upstream is private.
     #[serde(default = "default_listen_addr")]
     listen_addr: String,
+    // Optional read only dashboard. Off unless an address is set. Needs SENTINEL_ADMIN_TOKEN.
+    #[serde(default)]
+    admin_listen_addr: Option<String>,
+    // The dashboard refuses non loopback addresses unless this is true (for example inside Docker).
+    #[serde(default)]
+    admin_allow_non_loopback: bool,
 }
 
 /// Fixed-window limiter keyed by authenticated client name.
@@ -299,19 +539,25 @@ async fn proxy_handler(State(state): State<AppState>, request: Request<Body>) ->
     });
 
     let method = parts.method.as_str();
+    // Log paths the same way for every event: without the gateway's own /proxy prefix.
+    let logged_path = parts
+        .uri
+        .path()
+        .strip_prefix("/proxy")
+        .unwrap_or_else(|| parts.uri.path());
 
     let client_name =
         match supplied_token.and_then(|token| state.clients_by_token.get(&hash_token(token))) {
             Some(client) => client,
             None => {
-                audit("unauthorized", None, method, parts.uri.path());
+                audit("unauthorized", None, method, logged_path);
                 return response(StatusCode::UNAUTHORIZED, "Unauthorized");
             }
         };
 
     // Rate limit per authenticated client, before any other work is done.
     if !state.rate_limiter.allow(client_name) {
-        audit("rate_limited", Some(client_name), method, parts.uri.path());
+        audit("rate_limited", Some(client_name), method, logged_path);
         return response(StatusCode::TOO_MANY_REQUESTS, "Rate limit exceeded");
     }
 
@@ -477,8 +723,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
 
+    let policy = Arc::new(policy);
+    let upstream_display = upstream_base_url.to_string();
+
+    let admin = match &config.admin_listen_addr {
+        Some(addr) => Some(
+            load_admin(addr, config.admin_allow_non_loopback, &clients_by_token)
+                .unwrap_or_else(|error| panic!("Invalid dashboard configuration: {error}")),
+        ),
+        None => None,
+    };
+
     let state = AppState {
-        policy: Arc::new(policy),
+        policy: policy.clone(),
         clients_by_token: Arc::new(clients_by_token),
         upstream_base_url,
         http_client,
@@ -493,6 +750,29 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let gateway_app = Router::new()
         .route("/proxy/{*path}", any(proxy_handler))
         .with_state(state);
+
+    if let Some((admin_address, token_hash)) = admin {
+        let admin_listener = tokio::net::TcpListener::bind(admin_address).await?;
+        let admin_app = admin_router(AdminState {
+            policy,
+            token_hash,
+            upstream: upstream_display,
+            rate_limit_per_minute: config.rate_limit_per_minute,
+            started: Instant::now(),
+        });
+        println!(
+            "{}",
+            serde_json::json!({"ts": now_secs(), "event": "admin_listening", "addr": admin_address.to_string()})
+        );
+        tokio::spawn(async move {
+            if let Err(error) = axum::serve(admin_listener, admin_app)
+                .with_graceful_shutdown(shutdown_signal())
+                .await
+            {
+                eprintln!("[ADMIN SERVER ERROR] {error}");
+            }
+        });
+    }
 
     println!(
         "{}",
@@ -759,6 +1039,123 @@ mod tests {
             permissions: vec![permission("demo-app")],
         };
         assert!(validate_policy(&duplicate).is_err());
+    }
+
+    #[test]
+    fn admin_credentials_accept_basic_and_bearer_only_when_correct() {
+        let token = "admin-token-for-unit-tests-0123456789";
+        let expected = hash_token(token);
+
+        let basic = format!("Basic {}", BASE64.encode(format!("anyone:{token}")));
+        assert!(admin_credentials_ok(&basic, &expected));
+        assert!(admin_credentials_ok(&format!("Bearer {token}"), &expected));
+
+        let wrong = format!("Basic {}", BASE64.encode("anyone:wrong-password"));
+        assert!(!admin_credentials_ok(&wrong, &expected));
+        assert!(!admin_credentials_ok("Bearer nope", &expected));
+        assert!(!admin_credentials_ok("Basic not-base64!!", &expected));
+        assert!(!admin_credentials_ok(
+            &format!("Basic {}", BASE64.encode(token)),
+            &expected
+        ));
+        assert!(!admin_credentials_ok("", &expected));
+    }
+
+    #[tokio::test]
+    async fn dashboard_requires_login_and_serves_safe_assets() {
+        let token = "admin-token-for-dashboard-tests-0123456789";
+        let state = AdminState {
+            policy: Arc::new(Policy {
+                clients: vec![client("demo-app", "DEMO_TOKEN")],
+                permissions: vec![permission("demo-app")],
+            }),
+            token_hash: hash_token(token),
+            upstream: "http://127.0.0.1:9001/".to_owned(),
+            rate_limit_per_minute: 60,
+            started: Instant::now(),
+        };
+
+        // An attacker controlled path must come back as plain JSON text, never as markup.
+        record(&audit_entry(
+            "deny",
+            Some("demo-app"),
+            "GET",
+            "/<script>alert(1)</script>",
+        ));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, admin_router(state)).await.unwrap();
+        });
+
+        let http = reqwest::Client::new();
+        let base = format!("http://{address}");
+
+        let denied = http
+            .get(format!("{base}/api/summary"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
+        assert!(denied.headers().contains_key("www-authenticate"));
+        let denied_page = http.get(format!("{base}/")).send().await.unwrap();
+        assert_eq!(denied_page.status(), StatusCode::UNAUTHORIZED);
+
+        let summary = http
+            .get(format!("{base}/api/summary"))
+            .bearer_auth(token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(summary.status(), StatusCode::OK);
+        let body: serde_json::Value = serde_json::from_str(&summary.text().await.unwrap()).unwrap();
+        assert_eq!(body["clients"][0]["name"], "demo-app");
+        assert_eq!(body["permissions"][0]["path"], "/v1/status");
+        assert!(body.to_string().contains("alert(1)"));
+        assert!(!body.to_string().contains("DEMO_TOKEN"));
+
+        let page = http
+            .get(format!("{base}/"))
+            .bearer_auth(token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(page.status(), StatusCode::OK);
+        let csp = page.headers()["content-security-policy"]
+            .to_str()
+            .unwrap()
+            .to_owned();
+        assert!(csp.contains("default-src 'none'") && csp.contains("script-src 'self'"));
+        assert!(page.text().await.unwrap().contains("SENTINEL API"));
+    }
+
+    #[test]
+    fn dashboard_config_is_validated() {
+        let none = HashMap::new();
+        // SAFETY: tests in this module that touch this variable run in this one test only.
+        unsafe {
+            env::set_var(
+                "SENTINEL_ADMIN_TOKEN",
+                "admin-token-for-config-tests-0123456789",
+            )
+        };
+
+        assert!(load_admin("127.0.0.1:8081", false, &none).is_ok());
+        assert!(load_admin("0.0.0.0:8081", false, &none).is_err());
+        assert!(load_admin("0.0.0.0:8081", true, &none).is_ok());
+        assert!(load_admin("not-an-address", false, &none).is_err());
+
+        let clash = HashMap::from([(
+            hash_token("admin-token-for-config-tests-0123456789"),
+            "demo-app".to_owned(),
+        )]);
+        assert!(load_admin("127.0.0.1:8081", false, &clash).is_err());
+
+        unsafe { env::set_var("SENTINEL_ADMIN_TOKEN", "short") };
+        assert!(load_admin("127.0.0.1:8081", false, &none).is_err());
+        unsafe { env::remove_var("SENTINEL_ADMIN_TOKEN") };
+        assert!(load_admin("127.0.0.1:8081", false, &none).is_err());
     }
 
     #[test]

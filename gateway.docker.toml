@@ -4,3 +4,7 @@ policy_file = "policy.toml"
 rate_limit_per_minute = 60
 # Listens on all interfaces inside the container. Publish the port to loopback only (see docker-compose.yml).
 listen_addr = "0.0.0.0:8080"
+
+# Dashboard inside the container. docker-compose.yml publishes it on loopback only.
+admin_listen_addr = "0.0.0.0:8081"
+admin_allow_non_loopback = true

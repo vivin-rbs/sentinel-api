@@ -23,6 +23,7 @@ git clone https://github.com/vivin-rbs/sentinel-api
 cd sentinel-api
 export SENTINEL_DEMO_APP_TOKEN=$(openssl rand -hex 32)
 export SENTINEL_BILLING_APP_TOKEN=$(openssl rand -hex 32)
+export SENTINEL_ADMIN_TOKEN=$(openssl rand -hex 32)   # password for the dashboard
 cargo run
 ```
 
@@ -31,11 +32,19 @@ In a second terminal, run `./demo.sh` (or `./demo.ps1` on Windows). It shows an 
 With Docker instead:
 
 ```
-cp .env.example .env     # put two long random tokens in it
+cp .env.example .env     # put three long random tokens in it
 docker compose up --build
 ```
 
-The Docker setup publishes the port on loopback only.
+The Docker setup publishes its ports on loopback only.
+
+## Dashboard
+
+![SENTINEL API dashboard](docs/dashboard.png)
+
+Open http://127.0.0.1:8081 while the gateway runs. Your browser will ask for a login: use any username and `SENTINEL_ADMIN_TOKEN` as the password. The page shows allowed, denied, unauthorized and rate limited counts, a row per client, the active policy, and a live feed of recent decisions, refreshed every two seconds.
+
+It is read only and built into the same Rust binary, so there is nothing else to install. It only listens on loopback by default, refuses to start without a strong token, and renders all request data as plain text. Counts are in memory and reset when the gateway restarts. Remove `admin_listen_addr` from `gateway.toml` to turn it off.
 
 ## Configuration
 
@@ -47,6 +56,8 @@ The Docker setup publishes the port on loopback only.
 | `policy_file` | required | Path to the policy file. |
 | `rate_limit_per_minute` | `60` | Requests per client per minute. Over the limit gets `429`. |
 | `listen_addr` | `127.0.0.1:8080` | Address the gateway listens on. |
+| `admin_listen_addr` | unset | Address for the read only dashboard. Needs `SENTINEL_ADMIN_TOKEN`. Leave unset to disable it. |
+| `admin_allow_non_loopback` | `false` | Must be `true` to serve the dashboard on a non loopback address (the Docker image does this and publishes the port on loopback only). |
 
 Set `SENTINEL_CONFIG` to use a different config file path.
 
@@ -173,7 +184,7 @@ Every decision is written to stdout as one JSON object per line, so it works wit
 {"client":null,"event":"unauthorized","method":"GET","path":"/proxy/v1/status","ts":1797698905}
 ```
 
-Events: `listening`, `allow`, `deny`, `unauthorized`, `rate_limited`, `bad_path`, `unknown_route`, `upstream_error`, `shutdown`. Tokens are never logged, and logged paths are cut at 200 characters. The local mock upstream writes to stderr.
+Events: `listening`, `admin_listening`, `allow`, `deny`, `unauthorized`, `rate_limited`, `bad_path`, `unknown_route`, `upstream_error`, `shutdown`. Tokens are never logged, and logged paths are cut at 200 characters. The local mock upstream writes to stderr.
 
 Stop the gateway with Ctrl+C or SIGTERM. It stops accepting connections and lets requests in flight finish.
 
@@ -195,6 +206,7 @@ Ideas that would move this toward production use. Each has an issue you can pick
 - [x] Load clients and tokens from the policy file instead of fixed environment variable names
 - [x] Hash stored tokens before lookup
 - [x] Structured JSON audit log
+- [x] Read only web dashboard
 - [ ] Prometheus metrics endpoint
 - [ ] Policy rules that can match query parameters
 - [x] Graceful shutdown
