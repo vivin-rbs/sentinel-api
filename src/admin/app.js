@@ -49,7 +49,7 @@ function render(data) {
 
   $("clients").replaceChildren(
     ...data.clients.map((c) =>
-      row([td(c.name, "mono"), td(c.allow, "num"), td(c.deny, "num"), td(c.rate_limited, "num"), td(c.bad_path, "num")])
+      row([td(c.name, "mono"), td(c.limit_per_minute, "num"), td(c.allow, "num"), td(c.deny, "num"), td(c.rate_limited, "num"), td(c.bad_path, "num")])
     )
   );
 

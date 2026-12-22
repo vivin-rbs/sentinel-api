@@ -14,7 +14,7 @@ use std::{
     env, fs,
     net::SocketAddr,
     sync::{
-        Arc, Mutex, OnceLock,
+        Arc, Mutex, OnceLock, RwLock,
         atomic::{AtomicUsize, Ordering},
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -37,6 +37,24 @@ struct ApiPermission {
 struct ClientConfig {
     name: String,
     token_env: String,
+    // Optional override of the gateway wide rate_limit_per_minute for this client.
+    #[serde(default)]
+    rate_limit_per_minute: Option<u32>,
+}
+
+/// Everything that changes when policy.toml is reloaded. Swapped as one unit, so a
+/// request always sees a policy and token table that belong together.
+struct Live {
+    policy: Policy,
+    clients_by_token: HashMap<TokenHash, String>,
+}
+
+type SharedLive = Arc<RwLock<Arc<Live>>>;
+
+fn current(live: &SharedLive) -> Arc<Live> {
+    live.read()
+        .unwrap_or_else(|error| error.into_inner())
+        .clone()
 }
 
 #[derive(Debug, Deserialize)]
@@ -120,7 +138,7 @@ fn audit(event: &str, client: Option<&str>, method: &str, path: &str) {
 
 #[derive(Clone)]
 struct AdminState {
-    policy: Arc<Policy>,
+    live: SharedLive,
     token_hash: TokenHash,
     upstream: String,
     rate_limit_per_minute: u32,
@@ -222,7 +240,9 @@ async fn admin_summary(State(state): State<AdminState>) -> axum::Json<serde_json
         )
     };
 
-    let clients: Vec<_> = state
+    let live = current(&state.live);
+
+    let clients: Vec<_> = live
         .policy
         .clients
         .iter()
@@ -236,6 +256,7 @@ async fn admin_summary(State(state): State<AdminState>) -> axum::Json<serde_json
             };
             serde_json::json!({
                 "name": client.name,
+                "limit_per_minute": client.rate_limit_per_minute.unwrap_or(state.rate_limit_per_minute),
                 "allow": count("allow"),
                 "deny": count("deny"),
                 "rate_limited": count("rate_limited"),
@@ -244,7 +265,7 @@ async fn admin_summary(State(state): State<AdminState>) -> axum::Json<serde_json
         })
         .collect();
 
-    let permissions: Vec<_> = state
+    let permissions: Vec<_> = live
         .policy
         .permissions
         .iter()
@@ -268,8 +289,79 @@ async fn admin_summary(State(state): State<AdminState>) -> axum::Json<serde_json
     }))
 }
 
+fn prom_label(value: &str) -> String {
+    value
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n")
+}
+
+/// Prometheus text format. Served on the dashboard listener behind the same login,
+/// so a scraper uses `Authorization: Bearer <SENTINEL_ADMIN_TOKEN>`.
+async fn admin_metrics(State(state): State<AdminState>) -> Response<Body> {
+    let (totals, by_client) = {
+        let stats = stats().lock().unwrap_or_else(|error| error.into_inner());
+        (stats.totals.clone(), stats.by_client.clone())
+    };
+    let live = current(&state.live);
+
+    let mut out = String::new();
+    out.push_str("# HELP sentinel_events_total Gateway events by type since start.\n");
+    out.push_str("# TYPE sentinel_events_total counter\n");
+    let mut events: Vec<_> = totals.iter().collect();
+    events.sort();
+    for (event, count) in events {
+        out.push_str(&format!(
+            "sentinel_events_total{{event=\"{}\"}} {count}\n",
+            prom_label(event)
+        ));
+    }
+
+    out.push_str(
+        "# HELP sentinel_client_events_total Gateway events by client and type since start.\n",
+    );
+    out.push_str("# TYPE sentinel_client_events_total counter\n");
+    let mut clients: Vec<_> = by_client.iter().collect();
+    clients.sort_by(|a, b| a.0.cmp(b.0));
+    for (client, events) in clients {
+        let mut events: Vec<_> = events.iter().collect();
+        events.sort();
+        for (event, count) in events {
+            out.push_str(&format!(
+                "sentinel_client_events_total{{client=\"{}\",event=\"{}\"}} {count}\n",
+                prom_label(client),
+                prom_label(event)
+            ));
+        }
+    }
+
+    out.push_str("# HELP sentinel_uptime_seconds Seconds since the gateway started.\n");
+    out.push_str("# TYPE sentinel_uptime_seconds gauge\n");
+    out.push_str(&format!(
+        "sentinel_uptime_seconds {}\n",
+        state.started.elapsed().as_secs()
+    ));
+    out.push_str(
+        "# HELP sentinel_clients Clients in the active policy.\n# TYPE sentinel_clients gauge\n",
+    );
+    out.push_str(&format!("sentinel_clients {}\n", live.policy.clients.len()));
+    out.push_str("# HELP sentinel_permissions Permissions in the active policy.\n# TYPE sentinel_permissions gauge\n");
+    out.push_str(&format!(
+        "sentinel_permissions {}\n",
+        live.policy.permissions.len()
+    ));
+
+    Response::builder()
+        .status(StatusCode::OK)
+        .header("content-type", "text/plain; version=0.0.4; charset=utf-8")
+        .header("cache-control", "no-store")
+        .body(Body::from(out))
+        .expect("metrics response is valid")
+}
+
 fn admin_router(state: AdminState) -> Router {
     Router::new()
+        .route("/metrics", get(admin_metrics))
         .route("/", get(admin_index))
         .route("/app.js", get(admin_js))
         .route("/style.css", get(admin_css))
@@ -359,7 +451,8 @@ impl RateLimiter {
     }
 
     /// Returns true when the request fits inside the client's current window.
-    fn allow(&self, client: &str) -> bool {
+    fn allow(&self, client: &str, limit_override: Option<u32>) -> bool {
+        let limit = limit_override.unwrap_or(self.limit);
         let mut clients = self
             .clients
             .lock()
@@ -370,7 +463,7 @@ impl RateLimiter {
         if now.duration_since(entry.0) >= self.window {
             *entry = (now, 0);
         }
-        if entry.1 >= self.limit {
+        if entry.1 >= limit {
             return false;
         }
 
@@ -381,9 +474,9 @@ impl RateLimiter {
 
 #[derive(Clone)]
 struct AppState {
-    policy: Arc<Policy>,
+    // Policy and token table, swapped atomically when policy.toml is reloaded.
     // Tokens are loaded from server environment variables and never logged.
-    clients_by_token: Arc<HashMap<TokenHash, String>>,
+    live: SharedLive,
     upstream_base_url: reqwest::Url,
     http_client: reqwest::Client,
     rate_limiter: Arc<RateLimiter>,
@@ -420,6 +513,12 @@ fn validate_policy(policy: &Policy) -> Result<(), String> {
     }
     let mut seen_clients = std::collections::HashSet::new();
     for client in &policy.clients {
+        if client.rate_limit_per_minute == Some(0) {
+            return Err(format!(
+                "client {:?} has rate_limit_per_minute = 0",
+                client.name
+            ));
+        }
         if client.name.trim().is_empty() || client.token_env.trim().is_empty() {
             return Err("every client needs a name and a token_env".to_owned());
         }
@@ -520,8 +619,140 @@ fn load_token(
     Ok(())
 }
 
+fn config_path() -> String {
+    // SENTINEL_CONFIG lets containers and services point at their own config file.
+    env::var("SENTINEL_CONFIG").unwrap_or_else(|_| "gateway.toml".to_owned())
+}
+
+fn load_config() -> Result<(GatewayConfig, reqwest::Url), String> {
+    let path = config_path();
+    let text = fs::read_to_string(&path).map_err(|error| format!("cannot read {path}: {error}"))?;
+    let config: GatewayConfig =
+        toml::from_str(&text).map_err(|error| format!("invalid {path}: {error}"))?;
+
+    let upstream = parse_upstream_base_url(&config.upstream_base_url)
+        .map_err(|error| format!("invalid upstream configuration: {error}"))?;
+    if config.rate_limit_per_minute == 0 {
+        return Err("rate_limit_per_minute must be at least 1".to_owned());
+    }
+    config
+        .listen_addr
+        .parse::<SocketAddr>()
+        .map_err(|error| format!("invalid listen_addr: {error}"))?;
+
+    Ok((config, upstream))
+}
+
+/// Reads, validates and loads the tokens for a policy file. Never partially applies.
+fn build_live(policy_file: &str) -> Result<Live, String> {
+    let text = fs::read_to_string(policy_file)
+        .map_err(|error| format!("cannot read {policy_file}: {error}"))?;
+    let policy: Policy =
+        toml::from_str(&text).map_err(|error| format!("invalid {policy_file}: {error}"))?;
+    validate_policy(&policy).map_err(|error| format!("invalid policy: {error}"))?;
+
+    let mut clients_by_token = HashMap::new();
+    for client in &policy.clients {
+        load_token(&client.token_env, &client.name, &mut clients_by_token)
+            .map_err(|error| format!("token for client {}: {error}", client.name))?;
+    }
+
+    Ok(Live {
+        policy,
+        clients_by_token,
+    })
+}
+
+/// Loads the policy again and swaps it in. On any error the old policy stays active.
+fn try_reload(
+    policy_file: &str,
+    live: &SharedLive,
+    reserved: Option<TokenHash>,
+) -> Result<(), String> {
+    let new_live = build_live(policy_file)?;
+    if reserved.is_some_and(|hash| new_live.clients_by_token.contains_key(&hash)) {
+        return Err("a client token matches SENTINEL_ADMIN_TOKEN".to_owned());
+    }
+    *live.write().unwrap_or_else(|error| error.into_inner()) = Arc::new(new_live);
+    Ok(())
+}
+
+fn file_stamp(path: &str) -> Option<(Option<SystemTime>, u64)> {
+    fs::metadata(path)
+        .ok()
+        .map(|metadata| (metadata.modified().ok(), metadata.len()))
+}
+
+/// Polls the policy file and reloads it when it changes. Polling works the same on
+/// Linux, macOS and Windows. A bad edit is logged and ignored.
+async fn watch_policy(policy_file: String, live: SharedLive, reserved: Option<TokenHash>) {
+    let mut last = file_stamp(&policy_file);
+    let mut ticker = tokio::time::interval(Duration::from_secs(2));
+    ticker.tick().await;
+
+    loop {
+        ticker.tick().await;
+        let stamp = file_stamp(&policy_file);
+        if stamp == last {
+            continue;
+        }
+        last = stamp;
+
+        match try_reload(&policy_file, &live, reserved) {
+            Ok(()) => audit("policy_reloaded", None, "-", &policy_file),
+            Err(error) => {
+                eprintln!("[RELOAD FAILED] {error}");
+                audit("reload_failed", None, "-", &error);
+            }
+        }
+    }
+}
+
+/// Validates everything the gateway needs to start, without starting it.
+fn check_config() -> Result<Vec<String>, String> {
+    let (config, upstream) = load_config()?;
+    let live = build_live(&config.policy_file)?;
+
+    let mut lines = vec![
+        format!("upstream: {upstream}"),
+        format!("listen: {}", config.listen_addr),
+        format!(
+            "clients: {}, permissions: {}",
+            live.policy.clients.len(),
+            live.policy.permissions.len()
+        ),
+        format!(
+            "default rate limit: {} per minute",
+            config.rate_limit_per_minute
+        ),
+    ];
+    match &config.admin_listen_addr {
+        Some(addr) => {
+            load_admin(
+                addr,
+                config.admin_allow_non_loopback,
+                &live.clients_by_token,
+            )?;
+            lines.push(format!("dashboard: http://{addr}"));
+        }
+        None => lines.push("dashboard: off".to_owned()),
+    }
+    Ok(lines)
+}
+
+fn fail(message: &str) -> ! {
+    eprintln!("sentinel-api: {message}");
+    std::process::exit(1);
+}
+
+const USAGE: &str = "SENTINEL-API: a small policy gateway for API access\n\n\
+USAGE:\n    sentinel-api              start the gateway\n    sentinel-api check-config validate the configuration and exit\n    sentinel-api --version    print the version\n\n\
+Configuration is read from gateway.toml, or the file named by SENTINEL_CONFIG.";
+
 async fn proxy_handler(State(state): State<AppState>, request: Request<Body>) -> Response<Body> {
     let (parts, body) = request.into_parts();
+    // One consistent snapshot of policy and tokens for the whole request.
+    let live = current(&state.live);
 
     // 1. Authenticate. The request never chooses its own client identity.
     let authorization = parts
@@ -547,7 +778,7 @@ async fn proxy_handler(State(state): State<AppState>, request: Request<Body>) ->
         .unwrap_or_else(|| parts.uri.path());
 
     let client_name =
-        match supplied_token.and_then(|token| state.clients_by_token.get(&hash_token(token))) {
+        match supplied_token.and_then(|token| live.clients_by_token.get(&hash_token(token))) {
             Some(client) => client,
             None => {
                 audit("unauthorized", None, method, logged_path);
@@ -556,7 +787,13 @@ async fn proxy_handler(State(state): State<AppState>, request: Request<Body>) ->
         };
 
     // Rate limit per authenticated client, before any other work is done.
-    if !state.rate_limiter.allow(client_name) {
+    let client_limit = live
+        .policy
+        .clients
+        .iter()
+        .find(|client| client.name == *client_name)
+        .and_then(|client| client.rate_limit_per_minute);
+    if !state.rate_limiter.allow(client_name, client_limit) {
         audit("rate_limited", Some(client_name), method, logged_path);
         return response(StatusCode::TOO_MANY_REQUESTS, "Rate limit exceeded");
     }
@@ -573,7 +810,7 @@ async fn proxy_handler(State(state): State<AppState>, request: Request<Body>) ->
     }
 
     // 3. Exact match: authenticated identity + HTTP method + normalized-safe path.
-    let permitted = state.policy.permissions.iter().any(|permission| {
+    let permitted = live.policy.permissions.iter().any(|permission| {
         permission.client.as_str() == client_name.as_str()
             && permission.method == method
             && permission.path == api_path
@@ -588,6 +825,7 @@ async fn proxy_handler(State(state): State<AppState>, request: Request<Body>) ->
     let body_bytes = match to_bytes(body, MAX_REQUEST_BODY_BYTES).await {
         Ok(bytes) => bytes,
         Err(_) => {
+            audit("body_too_large", Some(client_name), method, api_path);
             return response(
                 StatusCode::PAYLOAD_TOO_LARGE,
                 "Request body exceeds the 2 MiB limit",
@@ -674,27 +912,41 @@ async fn mock_users(State(hits): State<Arc<AtomicUsize>>) -> axum::Json<serde_js
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // SENTINEL_CONFIG lets containers and services point at their own config file.
-    let config_path = env::var("SENTINEL_CONFIG").unwrap_or_else(|_| "gateway.toml".to_owned());
-    let config_text = fs::read_to_string(&config_path)?;
-    let config: GatewayConfig = toml::from_str(&config_text)?;
-    let upstream_base_url = parse_upstream_base_url(&config.upstream_base_url)
-        .unwrap_or_else(|error| panic!("Invalid upstream configuration: {error}"));
-
-    let policy_text = fs::read_to_string(&config.policy_file)?;
-    let policy: Policy = toml::from_str(&policy_text)?;
-    validate_policy(&policy)
-        .unwrap_or_else(|error| panic!("Invalid policy configuration: {error}"));
-
-    let mut clients_by_token = HashMap::new();
-    for client in &policy.clients {
-        load_token(&client.token_env, &client.name, &mut clients_by_token)
-            .unwrap_or_else(|error| panic!("Invalid token for client {}: {error}", client.name));
+    match env::args().nth(1).as_deref() {
+        Some("check-config") => match check_config() {
+            Ok(lines) => {
+                for line in lines {
+                    println!("{line}");
+                }
+                println!("Config OK");
+                return Ok(());
+            }
+            Err(error) => fail(&error),
+        },
+        Some("--version" | "-V") => {
+            println!("sentinel-api {}", env!("CARGO_PKG_VERSION"));
+            return Ok(());
+        }
+        Some("--help" | "-h") => {
+            println!("{USAGE}");
+            return Ok(());
+        }
+        Some(other) => fail(&format!("unknown argument {other:?}. Try --help")),
+        None => {}
     }
 
-    if config.rate_limit_per_minute == 0 {
-        panic!("Invalid configuration: rate_limit_per_minute must be at least 1");
-    }
+    let (config, upstream_base_url) = load_config().unwrap_or_else(|error| fail(&error));
+    let live = build_live(&config.policy_file).unwrap_or_else(|error| fail(&error));
+
+    let admin = config.admin_listen_addr.as_ref().map(|addr| {
+        load_admin(
+            addr,
+            config.admin_allow_non_loopback,
+            &live.clients_by_token,
+        )
+        .unwrap_or_else(|error| fail(&format!("invalid dashboard configuration: {error}")))
+    });
+    let reserved_hash = admin.as_ref().map(|(_, hash)| *hash);
 
     let http_client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
@@ -723,20 +975,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
 
-    let policy = Arc::new(policy);
     let upstream_display = upstream_base_url.to_string();
-
-    let admin = match &config.admin_listen_addr {
-        Some(addr) => Some(
-            load_admin(addr, config.admin_allow_non_loopback, &clients_by_token)
-                .unwrap_or_else(|error| panic!("Invalid dashboard configuration: {error}")),
-        ),
-        None => None,
-    };
+    let shared: SharedLive = Arc::new(RwLock::new(Arc::new(live)));
+    tokio::spawn(watch_policy(
+        config.policy_file.clone(),
+        shared.clone(),
+        reserved_hash,
+    ));
 
     let state = AppState {
-        policy: policy.clone(),
-        clients_by_token: Arc::new(clients_by_token),
+        live: shared.clone(),
         upstream_base_url,
         http_client,
         rate_limiter: Arc::new(RateLimiter::new(
@@ -754,7 +1002,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some((admin_address, token_hash)) = admin {
         let admin_listener = tokio::net::TcpListener::bind(admin_address).await?;
         let admin_app = admin_router(AdminState {
-            policy,
+            live: shared,
             token_hash,
             upstream: upstream_display,
             rate_limit_per_minute: config.rate_limit_per_minute,
@@ -868,8 +1116,7 @@ mod tests {
             .build()
             .unwrap();
         let state = AppState {
-            policy: Arc::new(policy),
-            clients_by_token: Arc::new(clients_by_token),
+            live: shared_live(policy, clients_by_token),
             upstream_base_url: reqwest::Url::parse(&format!("http://{mock_address}")).unwrap(),
             http_client,
             rate_limiter: Arc::new(RateLimiter::new(1000, Duration::from_secs(60))),
@@ -981,28 +1228,36 @@ mod tests {
     fn rate_limiter_blocks_after_limit_and_isolates_clients() {
         let limiter = RateLimiter::new(2, Duration::from_secs(60));
 
-        assert!(limiter.allow("demo-app"));
-        assert!(limiter.allow("demo-app"));
-        assert!(!limiter.allow("demo-app"));
+        assert!(limiter.allow("demo-app", None));
+        assert!(limiter.allow("demo-app", None));
+        assert!(!limiter.allow("demo-app", None));
 
         // Another client has its own budget.
-        assert!(limiter.allow("billing-app"));
+        assert!(limiter.allow("billing-app", None));
     }
 
     #[test]
     fn rate_limiter_resets_after_window() {
         let limiter = RateLimiter::new(1, Duration::from_millis(50));
 
-        assert!(limiter.allow("demo-app"));
-        assert!(!limiter.allow("demo-app"));
+        assert!(limiter.allow("demo-app", None));
+        assert!(!limiter.allow("demo-app", None));
         std::thread::sleep(Duration::from_millis(80));
-        assert!(limiter.allow("demo-app"));
+        assert!(limiter.allow("demo-app", None));
+    }
+
+    fn shared_live(policy: Policy, clients_by_token: HashMap<TokenHash, String>) -> SharedLive {
+        Arc::new(RwLock::new(Arc::new(Live {
+            policy,
+            clients_by_token,
+        })))
     }
 
     fn client(name: &str, token_env: &str) -> ClientConfig {
         ClientConfig {
             name: name.to_owned(),
             token_env: token_env.to_owned(),
+            rate_limit_per_minute: None,
         }
     }
 
@@ -1065,10 +1320,13 @@ mod tests {
     async fn dashboard_requires_login_and_serves_safe_assets() {
         let token = "admin-token-for-dashboard-tests-0123456789";
         let state = AdminState {
-            policy: Arc::new(Policy {
-                clients: vec![client("demo-app", "DEMO_TOKEN")],
-                permissions: vec![permission("demo-app")],
-            }),
+            live: shared_live(
+                Policy {
+                    clients: vec![client("demo-app", "DEMO_TOKEN")],
+                    permissions: vec![permission("demo-app")],
+                },
+                HashMap::new(),
+            ),
             token_hash: hash_token(token),
             upstream: "http://127.0.0.1:9001/".to_owned(),
             rate_limit_per_minute: 60,
@@ -1156,6 +1414,151 @@ mod tests {
         assert!(load_admin("127.0.0.1:8081", false, &none).is_err());
         unsafe { env::remove_var("SENTINEL_ADMIN_TOKEN") };
         assert!(load_admin("127.0.0.1:8081", false, &none).is_err());
+    }
+
+    #[test]
+    fn per_client_rate_limit_overrides_default() {
+        let limiter = RateLimiter::new(100, Duration::from_secs(60));
+
+        assert!(limiter.allow("slow-app", Some(1)));
+        assert!(!limiter.allow("slow-app", Some(1)));
+        assert!(limiter.allow("fast-app", None));
+        assert!(limiter.allow("fast-app", None));
+    }
+
+    #[test]
+    fn policy_validation_rejects_zero_client_limit() {
+        let mut limited = client("demo-app", "DEMO_TOKEN");
+        limited.rate_limit_per_minute = Some(0);
+        let policy = Policy {
+            clients: vec![limited],
+            permissions: vec![permission("demo-app")],
+        };
+        assert!(validate_policy(&policy).is_err());
+    }
+
+    #[test]
+    fn reload_swaps_good_policy_and_keeps_old_one_on_bad_edits() {
+        const TOKEN_A: &str = "reload-test-token-a-0123456789abcdefghij";
+        const TOKEN_B: &str = "reload-test-token-b-0123456789abcdefghij";
+        // SAFETY: these variable names are used by this test only.
+        unsafe {
+            env::set_var("SENTINEL_RELOAD_TEST_TOKEN_A", TOKEN_A);
+            env::set_var("SENTINEL_RELOAD_TEST_TOKEN_B", TOKEN_B);
+        }
+
+        let dir = env::temp_dir().join(format!("sentinel-reload-test-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("policy.toml");
+        let path = file.to_str().unwrap().to_owned();
+
+        let one = "[[clients]]\nname = \"one\"\ntoken_env = \"SENTINEL_RELOAD_TEST_TOKEN_A\"\n\n\
+                   [[permissions]]\nclient = \"one\"\npath = \"/v1/status\"\nmethod = \"GET\"\n";
+        let two = format!(
+            "{one}\n[[clients]]\nname = \"two\"\ntoken_env = \"SENTINEL_RELOAD_TEST_TOKEN_B\"\n\n\
+             [[permissions]]\nclient = \"two\"\npath = \"/v1/users\"\nmethod = \"GET\"\n"
+        );
+
+        fs::write(&file, one).unwrap();
+        let live: SharedLive = Arc::new(RwLock::new(Arc::new(build_live(&path).unwrap())));
+        assert_eq!(current(&live).policy.permissions.len(), 1);
+        assert!(
+            !current(&live)
+                .clients_by_token
+                .contains_key(&hash_token(TOKEN_B))
+        );
+
+        // A good edit takes effect, including the new client's token.
+        fs::write(&file, &two).unwrap();
+        assert!(try_reload(&path, &live, None).is_ok());
+        assert_eq!(current(&live).policy.permissions.len(), 2);
+        assert!(
+            current(&live)
+                .clients_by_token
+                .contains_key(&hash_token(TOKEN_B))
+        );
+
+        // A permission for an unknown client is rejected and the old policy stays.
+        fs::write(
+            &file,
+            "[[clients]]\nname = \"one\"\ntoken_env = \"SENTINEL_RELOAD_TEST_TOKEN_A\"\n\n\
+             [[permissions]]\nclient = \"ghost\"\npath = \"/v1/status\"\nmethod = \"GET\"\n",
+        )
+        .unwrap();
+        assert!(try_reload(&path, &live, None).is_err());
+        assert_eq!(current(&live).policy.permissions.len(), 2);
+
+        // Broken TOML and a missing file are rejected too.
+        fs::write(&file, "this is [[[ not toml").unwrap();
+        assert!(try_reload(&path, &live, None).is_err());
+        assert_eq!(current(&live).policy.permissions.len(), 2);
+        fs::remove_file(&file).unwrap();
+        assert!(try_reload(&path, &live, None).is_err());
+        assert_eq!(current(&live).policy.permissions.len(), 2);
+
+        // A client token that equals the admin token is refused.
+        fs::write(&file, &two).unwrap();
+        assert!(try_reload(&path, &live, Some(hash_token(TOKEN_A))).is_err());
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn metric_labels_are_escaped() {
+        assert_eq!(prom_label(r#"a"b\c"#), r#"a\"b\\c"#);
+        assert_eq!(prom_label("line\nbreak"), "line\\nbreak");
+    }
+
+    #[tokio::test]
+    async fn metrics_endpoint_needs_login_and_reports_counts() {
+        let token = "admin-token-for-metrics-tests-0123456789";
+        let state = AdminState {
+            live: shared_live(
+                Policy {
+                    clients: vec![client("metrics-test-client", "X")],
+                    permissions: vec![permission("metrics-test-client")],
+                },
+                HashMap::new(),
+            ),
+            token_hash: hash_token(token),
+            upstream: "http://127.0.0.1:9001/".to_owned(),
+            rate_limit_per_minute: 60,
+            started: Instant::now(),
+        };
+        record(&audit_entry(
+            "deny",
+            Some("metrics-test-client"),
+            "GET",
+            "/v1/users",
+        ));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, admin_router(state)).await.unwrap();
+        });
+
+        let http = reqwest::Client::new();
+        let url = format!("http://{address}/metrics");
+        assert_eq!(
+            http.get(&url).send().await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+
+        let response = http.get(&url).bearer_auth(token).send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(
+            response.headers()["content-type"]
+                .to_str()
+                .unwrap()
+                .starts_with("text/plain")
+        );
+        let body = response.text().await.unwrap();
+        assert!(body.contains(
+            "sentinel_client_events_total{client=\"metrics-test-client\",event=\"deny\"} 1"
+        ));
+        assert!(body.contains("sentinel_clients 1"));
+        assert!(body.contains("# TYPE sentinel_uptime_seconds gauge"));
     }
 
     #[test]

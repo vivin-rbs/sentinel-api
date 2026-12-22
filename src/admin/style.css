@@ -33,6 +33,7 @@ code, .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monosp
 .badge { display: inline-block; padding: 1px 9px; border-radius: 999px; font-size: 12px; font-weight: 600; color: #fff; background: var(--muted); }
 .badge.allow { background: var(--allow); } .badge.deny { background: var(--deny); }
 .badge.unauthorized { background: var(--unauth); } .badge.rate_limited { background: var(--limit); }
-.badge.bad_path, .badge.unknown_route, .badge.upstream_error { background: var(--path); }
+.badge.bad_path, .badge.unknown_route, .badge.upstream_error, .badge.body_too_large { background: var(--path); }
+.badge.policy_reloaded { background: var(--accent); } .badge.reload_failed { background: var(--deny); }
 .muted { color: var(--muted); }
 footer { text-align: center; padding: 16px; font-size: 12px; }
