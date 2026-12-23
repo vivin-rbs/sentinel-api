@@ -1,6 +1,6 @@
 [package]
 name = "sentinel-api"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "A Rust reverse-proxy API gateway with per-client token authentication and explicit allowlist authorization"
 license = "MIT"

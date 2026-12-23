@@ -61,6 +61,62 @@ It is read only and built into the same Rust binary, so there is nothing else to
 
 Set `SENTINEL_CONFIG` to use a different config file path.
 
+### Per client limits
+
+A client in `policy.toml` can have its own limit, which replaces the default for that client only:
+
+```toml
+[[clients]]
+name = "billing-app"
+token_env = "SENTINEL_BILLING_APP_TOKEN"
+rate_limit_per_minute = 10
+```
+
+### Hot reload
+
+The gateway checks `policy.toml` every two seconds. When it changes, the new policy is fully validated and swapped in with no restart and no dropped requests. If the edit is invalid, the old policy stays active and a `reload_failed` event is logged. Token values and `gateway.toml` are read at startup only, so changing those needs a restart.
+
+### Check a config before deploying
+
+```
+sentinel-api check-config
+```
+
+Validates `gateway.toml`, the policy and the token environment variables without starting the server. It exits with code 1 and one line of explanation if anything is wrong, so it works as a CI step.
+
+## Metrics
+
+`/metrics` on the dashboard listener serves Prometheus text format. It uses the same login as the dashboard (Basic or Bearer with `SENTINEL_ADMIN_TOKEN`).
+
+```yaml
+scrape_configs:
+  - job_name: sentinel-api
+    authorization:
+      credentials: "<your SENTINEL_ADMIN_TOKEN>"
+    static_configs:
+      - targets: ["127.0.0.1:8081"]
+```
+
+It reports totals per decision and per client. Counters reset when the gateway restarts, which Prometheus handles as a normal counter reset.
+
+## Benchmarks
+
+Measured with `examples/loadgen.rs` against the mock upstream, release build, on a shared 2 vCPU Intel Xeon at 2.1 GHz where the load generator competed for the same CPUs. Treat these as rough numbers for a small machine, not a promise.
+
+| Case | Requests per second | p50 | p99 |
+| --- | --- | --- | --- |
+| Upstream directly, 32 connections | 52,365 | 0.58 ms | 1.29 ms |
+| Through the gateway, 32 connections | 21,560 | 1.45 ms | 2.53 ms |
+| Policy deny, 32 connections | 48,540 | 0.58 ms | 1.72 ms |
+| Upstream directly, 1 connection | 17,255 | 0.05 ms | 0.09 ms |
+| Through the gateway, 1 connection | 11,058 | 0.09 ms | 0.12 ms |
+
+With one connection the gateway adds about 0.04 ms to a request. At 32 connections the machine is saturated, so the numbers mostly show CPU sharing. Run it yourself (set `rate_limit_per_minute` very high first, or the limiter will answer 429):
+
+```
+cargo run --release --example loadgen -- http://127.0.0.1:8080/proxy/v1/status 32 10 <client token>
+```
+
 ## Architecture
 
 ```mermaid
@@ -184,7 +240,7 @@ Every decision is written to stdout as one JSON object per line, so it works wit
 {"client":null,"event":"unauthorized","method":"GET","path":"/proxy/v1/status","ts":1797698905}
 ```
 
-Events: `listening`, `admin_listening`, `allow`, `deny`, `unauthorized`, `rate_limited`, `bad_path`, `unknown_route`, `upstream_error`, `shutdown`. Tokens are never logged, and logged paths are cut at 200 characters. The local mock upstream writes to stderr.
+Events: `listening`, `admin_listening`, `allow`, `deny`, `unauthorized`, `rate_limited`, `bad_path`, `unknown_route`, `upstream_error`, `body_too_large`, `policy_reloaded`, `reload_failed`, `shutdown`. Tokens are never logged, and logged paths are cut at 200 characters. The local mock upstream writes to stderr.
 
 Stop the gateway with Ctrl+C or SIGTERM. It stops accepting connections and lets requests in flight finish.
 
@@ -192,9 +248,11 @@ Stop the gateway with Ctrl+C or SIGTERM. It stops accepting connections and lets
 
 **Trusted inputs:** `gateway.toml`, `policy.toml`, deployment environment, and the upstream server are administrator-controlled. Protect configuration changes as privileged operations.
 
-**Not yet implemented:** token rotation/revocation without restart, a secure token-provisioning interface, persistent audit storage, per-client quotas, rate limit state shared across instances, metrics, distributed policy management, TLS termination at the gateway, container hardening, and coverage-guided fuzzing (the path validator has randomized property tests, but no `cargo-fuzz` target yet).
+**Not yet implemented:** token rotation/revocation without restart, a secure token-provisioning interface, persistent audit storage, rate limit state shared across instances, distributed policy management, TLS termination at the gateway, container hardening, and coverage-guided fuzzing (the path validator has randomized property tests, but no `cargo-fuzz` target yet).
 
 The current policy authorizes on method and path, not query-parameter values. Query strings are passed upstream unchanged; applications whose authorization depends on query parameters need additional policy rules. The example also runs its mock upstream inside the same binary for local convenience. Do not expose this configuration to the public internet or describe the project as production-ready.
+
+See [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md) for what is defended against, what is not, and why.
 
 A further deployment requirement is network isolation: if clients can call the upstream directly, they can bypass the gateway. Production upstreams must be private/restricted so application clients reach them only through the intended enforcement point.
 
@@ -202,12 +260,14 @@ A further deployment requirement is network isolation: if clients can call the u
 
 Ideas that would move this toward production use. Each has an issue you can pick up.
 
-- [ ] Reload tokens and policy without a restart
+- [x] Reload the policy without a restart (token values still need a restart)
 - [x] Load clients and tokens from the policy file instead of fixed environment variable names
 - [x] Hash stored tokens before lookup
 - [x] Structured JSON audit log
 - [x] Read only web dashboard
-- [ ] Prometheus metrics endpoint
+- [x] Prometheus metrics endpoint
+- [x] Per client rate limits
+- [x] Written threat model and weekly `cargo audit`
 - [ ] Policy rules that can match query parameters
 - [x] Graceful shutdown
 - [x] Randomized property tests for path validation (a `cargo-fuzz` target is still open)

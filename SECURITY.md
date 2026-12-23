@@ -15,3 +15,5 @@ Anything that lets a caller bypass authentication, call a route their client is 
 ## Supported versions
 
 Only the latest release and the `main` branch.
+
+For what the project does and does not defend against, see [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md).
