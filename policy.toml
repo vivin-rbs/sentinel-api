@@ -1,3 +1,12 @@
+# Each client maps to a token held in an environment variable. Tokens never go in this file.
+[[clients]]
+name = "demo-app"
+token_env = "SENTINEL_DEMO_APP_TOKEN"
+
+[[clients]]
+name = "billing-app"
+token_env = "SENTINEL_BILLING_APP_TOKEN"
+
 # Exact method + path permissions are evaluated after client authentication.
 
 [[permissions]]

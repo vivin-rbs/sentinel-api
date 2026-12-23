@@ -5,4 +5,5 @@ services:
     ports:
       # Published on loopback only. Do not expose this demo to the internet.
       - "127.0.0.1:8080:8080"
+      - "127.0.0.1:8081:8081"
     restart: unless-stopped

@@ -4,6 +4,12 @@ on:
   push:
   pull_request:
 
+env:
+  # Throwaway values so the config smoke test can run. Not secrets.
+  SENTINEL_DEMO_APP_TOKEN: ci-demo-token-0123456789abcdef0123456789
+  SENTINEL_BILLING_APP_TOKEN: ci-billing-token-0123456789abcdef012345
+  SENTINEL_ADMIN_TOKEN: ci-admin-token-0123456789abcdef0123456789
+
 jobs:
   verify:
     runs-on: ubuntu-latest
@@ -15,8 +21,20 @@ jobs:
       - name: Check formatting
         run: cargo fmt --all -- --check
       - name: Compile
-        run: cargo check
+        run: cargo check --all-targets
       - name: Tests
         run: cargo test
       - name: Clippy
         run: cargo clippy --all-targets -- -D warnings
+      - name: Config smoke test
+        run: cargo run --quiet -- check-config
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Tests
+        run: cargo test
+      - name: Config smoke test
+        run: cargo run --quiet -- check-config
